@@ -7,6 +7,11 @@ tmux panes / terminals.
 
 This is a multi-instance-safe fork of [karthiknitt/smart_resume](https://github.com/karthiknitt/smart_resume).
 
+It also ships `agent-pane`, a launcher for `claude` **and** `codex` that
+makes [zellij](https://zellij.dev) session resurrection reopen the same
+conversation in each pane. See
+[Zellij session resurrection](#zellij-session-resurrection).
+
 ## What's different from smart_resume
 
 | Concern | smart_resume | claude-auto-resume |
@@ -63,12 +68,28 @@ cd ~/git/priv/claude-auto-resume
 ./install.sh
 
 # Add to ~/.bashrc, ~/.zshrc, or ~/.zsh_alias:
-alias claude="$HOME/.claude/auto-resume/claude-auto-resume.sh"
-alias claude-safe="CLAUDE_AUTO_RESUME_SAFE=1 $HOME/.claude/auto-resume/claude-auto-resume.sh"
+alias claude="$HOME/.claude/auto-resume/agent-pane claude"
+alias claude-safe="CLAUDE_AUTO_RESUME_SAFE=1 $HOME/.claude/auto-resume/agent-pane claude"
+alias codex="$HOME/.claude/auto-resume/agent-pane codex --sandbox danger-full-access --ask-for-approval never"
 export PATH="$HOME/.claude/auto-resume:$PATH"
 ```
 
-Reload your shell, then `claude` is the wrapped version.
+`agent-pane claude` runs `claude-auto-resume.sh`, so you get rate-limit
+resume and zellij resurrection together. If you don't use zellij, alias
+`claude` straight to `claude-auto-resume.sh` instead; it works the same
+apart from resurrection.
+
+For zellij, add this to `~/.config/zellij/config.kdl` (zellij runs it with
+`sh -c`, so `$HOME` expands):
+
+```kdl
+post_command_discovery_hook "$HOME/.claude/auto-resume/zellij-resurrect-hook"
+```
+
+Reload your shell, then `claude` and `codex` are the wrapped versions.
+
+Requirements: bash 4.4+, `jq` (installer), GNU coreutils/findutils, `ps`,
+and `sqlite3` for codex panes (reads codex's thread index).
 
 ## Usage
 
@@ -89,6 +110,97 @@ exited    —         ar-2026-05-09-priv-baz-c30f99     12707       ~/git/priv/b
 
 `claude-resume-status -w` watches; `--gc` cleans up state files for
 wrappers whose PIDs are gone; `--json` dumps raw JSONL for piping.
+
+## Zellij session resurrection
+
+### The problem
+
+When zellij serializes a session it does not record the program you
+started in a pane. It records the command line of the **child of the pane's
+first process** (`ps -ao ppid,args`, keyed by parent pid). That works once:
+
+| Pane's process tree | What zellij records |
+|---|---|
+| `zsh` → `claude` | `claude …` |
+| resurrected pane: `claude` → `uv tool uvx serena …` | serena (claude's MCP child) |
+| resurrected pane: `node codex` → `codex` binary → `powershell.exe` | the bare codex binary, or its clipboard helper |
+
+After one resurrection the agent *is* the pane's first process, so every
+later save records one of its MCP servers instead. Codex has a second
+problem: it is recorded without a session id, so even a correct restore
+opens a new conversation.
+
+### How agent-pane fixes it
+
+```
+agent-pane <claude|codex> [--pane-tag TAG] [--resume-last] [agent args...]
+```
+
+1. **Tag on the command line.** On first launch `agent-pane` re-execs itself
+   with `--pane-tag <uuid>`, so the tag is part of whatever zellij records.
+2. **One stable child.** It then runs an inner copy of itself with identical
+   arguments as its only child. Whether the pane's first process is your
+   shell (normal launch) or `agent-pane` itself (resurrected pane), zellij
+   records `bash ~/.claude/auto-resume/agent-pane <agent> --pane-tag TAG …`.
+3. **Tag → session.** The inner copy keeps
+   `${XDG_STATE_HOME:-~/.local/state}/agent-pane/tags/TAG` pointing at the
+   pane's session id:
+   - **claude:** a new pane picks its id up front (`--session-id <uuid>`);
+     a resurrected pane runs `--resume <uuid>`.
+   - **codex:** codex can't take an id at launch, so a background watcher
+     reads codex's thread index (`threads` in `~/.codex/state_5.sqlite`,
+     the index `codex resume` uses) and records the first interactive
+     thread created in this cwd after launch. A resurrected pane runs
+     `codex resume <id> <your flags>`.
+4. **Claims.** `agent-pane/claims/<session-id>/pid` marks a session as open in
+   a live pane, so two panes never pick the same session.
+5. **Shell afterwards.** When a resurrected pane's agent exits, `agent-pane`
+   execs your `$SHELL`, so the pane stays usable.
+
+Arguments that already choose a session pass straight through: claude's
+`--resume/-r/--continue/-c/--session-id/--print/-p/--fork-session/--from-pr`,
+and any codex subcommand (`resume`, `exec`, `review`, …).
+
+### The zellij hook
+
+`bin/zellij-resurrect-hook` is zellij's `post_command_discovery_hook`. It
+runs once per process on every save and handles panes started before
+agent-pane existed:
+
+| Discovered command | Recorded as |
+|---|---|
+| `bash …/agent-pane …` | unchanged |
+| `claude …`, `bash …/claude-auto-resume.sh …` | `bash …/agent-pane claude --resume-last …` |
+| `codex …` (native binary or `node …/bin/codex`) | `bash …/agent-pane codex --resume-last …` |
+| `… start-mcp-server …`, `… mcp-server …`, `powershell.exe` | `$SHELL` (zellij restores a plain shell pane) |
+| anything else | unchanged |
+
+`--resume-last` resumes the newest session in the pane's cwd that no live
+pane has claimed. A pane already recorded as serena can't be traced back to
+its session, so it comes back as a shell; use `airesume` or
+`codex resume` to pick the conversation by hand.
+
+Zellij splits the hook's output on whitespace, so recorded arguments can't
+contain spaces. That limit comes from zellij and applied before agent-pane
+too.
+
+### Limitations
+
+- **Initial prompt is replayed:** `claude "fix the bug"` or `codex "…"` is
+  recorded with the prompt, and a resurrected pane sends it again.
+- **New sessions inside a pane:** the tag keeps the session the pane
+  started with. If you switch to another one from inside the agent (codex
+  `/new`, for example), resurrection reopens the original.
+- **Two codex panes in one directory** started within the same couple of
+  seconds may swap threads. Codex runs threads in a shared app-server
+  process, so there is no pid to tell them apart.
+- **Resurrected panes start suspended** ("press ENTER to run") unless you
+  attach with `zellij attach --force-run-commands`. That is zellij's default.
+- **Tag files** untouched for 60 days are deleted on the next launch.
+
+Logs: `${XDG_STATE_HOME:-~/.local/state}/agent-pane/agent-pane.log`
+(`LOG_LEVEL=DEBUG` for detail; the hook writes `resurrect-hook.log` only at
+DEBUG).
 
 ## Relocating a session to a different directory
 
@@ -192,6 +304,36 @@ was the upstream bug this fork fixes. If you still see it, run with
 diff-snapshot output: `snapshot_jsonl` should show the pre-launch set,
 and the new `.jsonl` post-launch should be unambiguous.
 
+**A resurrected codex pane says "codex not found"** — restored panes get
+the zellij server's environment, whose `PATH` may predate nvm's lazy-load.
+`agent-pane` falls back to the newest `~/.nvm/versions/node/*/bin/codex`;
+set `AGENT_PANE_CODEX_BIN=/path/to/codex` if codex lives elsewhere.
+
+**A pane resumed the wrong session** — check the log and the tag:
+`cat ~/.local/state/agent-pane/tags/<tag>` (the tag is in the pane's
+command line: `ps -o args= --ppid <pane pid>`). Fix it by writing the
+right session id into that file.
+
+## Testing
+
+```bash
+tests/run-tests.sh
+```
+
+Behaviour tests for `agent-pane` and `zellij-resurrect-hook`: stub
+`claude`/`codex` binaries, a throwaway `HOME` and a scratch sqlite thread
+index, so nothing real is touched. One test starts `agent-pane` as a session
+leader and checks the `ps` view zellij sees. Needs `sqlite3` and `setsid`.
+`claude-auto-resume.sh` itself has no automated tests.
+
+Lint: `shellcheck -x bin/* lib/agent-pane/*.sh tests/*.sh install.sh`.
+
 ## License
 
 MIT. Original work © Karthikeyan N (smart_resume).
+
+## Claude Sessions
+
+| Session | Summary | Date |
+|---------|---------|------|
+| `zellij-agent-resume` | Added agent-pane + zellij-resurrect-hook so zellij resurrection resumes the same claude/codex session; fixed cwd encoding and resume pinning in claude-auto-resume.sh | 2026-12-17 |

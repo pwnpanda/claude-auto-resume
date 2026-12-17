@@ -7,7 +7,7 @@
 #   1. Creates ~/.claude/auto-resume/{sessions,bin}
 #   2. Symlinks bin/* from the repo into ~/.claude/auto-resume/
 #   3. Adds the statusline hook to ~/.claude/settings.json (using jq).
-#   4. Prints the alias line to add to your shell rc.
+#   4. Prints the alias lines and zellij hook line to add.
 #
 # Re-runs are safe — symlinks get replaced, settings.json is patched
 # only if the statusline command isn't already pointing at our script.
@@ -23,6 +23,8 @@ mkdir -p "$DEST/sessions"
 ln -sfn "$REPO_DIR/bin/claude-auto-resume.sh"  "$DEST/claude-auto-resume.sh"
 ln -sfn "$REPO_DIR/bin/statusline.sh"          "$DEST/statusline.sh"
 ln -sfn "$REPO_DIR/bin/claude-resume-status"   "$DEST/claude-resume-status"
+ln -sfn "$REPO_DIR/bin/agent-pane"             "$DEST/agent-pane"
+ln -sfn "$REPO_DIR/bin/zellij-resurrect-hook"  "$DEST/zellij-resurrect-hook"
 
 chmod +x "$REPO_DIR"/bin/*
 
@@ -61,9 +63,14 @@ cat <<EOF
 
 Next steps
 ----------
-Add this alias to your shell rc (~/.bashrc or ~/.zshrc):
+Add these aliases to your shell rc (~/.bashrc or ~/.zshrc):
 
-  alias claude="\$HOME/.claude/auto-resume/claude-auto-resume.sh"
+  alias claude="\$HOME/.claude/auto-resume/agent-pane claude"
+  alias codex="\$HOME/.claude/auto-resume/agent-pane codex"
+
+For zellij session resurrection, add to ~/.config/zellij/config.kdl:
+
+  post_command_discovery_hook "$DEST/zellij-resurrect-hook"
 
 Then reload your shell, run \`claude\` as usual, and check status with:
 
