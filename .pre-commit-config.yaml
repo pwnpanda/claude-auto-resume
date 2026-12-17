@@ -1,0 +1,15 @@
+repos:
+  - repo: local
+    hooks:
+      - id: shellcheck
+        name: shellcheck
+        entry: shellcheck -x
+        language: system
+        files: ^(bin/|lib/|tests/|install\.sh)
+        types: [shell]
+      - id: tests
+        name: agent-pane tests
+        entry: tests/run-tests.sh
+        language: system
+        pass_filenames: false
+        files: ^(bin/agent-pane|bin/zellij-resurrect-hook|lib/|tests/)

@@ -1,0 +1,76 @@
+#!/bin/sh
+# zellij-resurrect-hook — zellij `post_command_discovery_hook`.
+#
+# Zellij runs this once per process (`ps -ao ppid,args`) when it serializes
+# a session, with the discovered command line in $RESURRECT_COMMAND, and
+# records whatever this prints instead. Zellij splits the output on
+# whitespace, so it cannot carry quoted arguments.
+#
+#   agent-pane ...                  → unchanged (already resumable)
+#   claude / claude-auto-resume.sh  → agent-pane claude --resume-last ...
+#   codex (native or node launcher) → agent-pane codex --resume-last ...
+#   MCP servers, clipboard helpers  → $SHELL, which zellij restores as a
+#                                     plain shell pane
+#   anything else                   → unchanged
+#
+# The middle rules only matter for panes started before agent-pane: those
+# record the agent's own children (serena via uv, codex's powershell
+# clipboard helper) instead of the agent.
+#
+# Config: post_command_discovery_hook "/home/<you>/.claude/auto-resume/zellij-resurrect-hook"
+# Logs:   LOG_LEVEL=DEBUG appends every rewrite to
+#         ${XDG_STATE_HOME:-~/.local/state}/agent-pane/resurrect-hook.log
+
+set -eu
+
+cmd=${RESURRECT_COMMAND:-}
+agent_pane=${AGENT_PANE:-$HOME/.claude/auto-resume/agent-pane}
+
+emit() {
+  if [ "${LOG_LEVEL:-INFO}" = DEBUG ] && [ "$1" != "$cmd" ]; then
+    log_dir=${XDG_STATE_HOME:-$HOME/.local/state}/agent-pane
+    mkdir -p "$log_dir"
+    printf '%s rewrite: %s → %s\n' "$(date '+%F %T')" "$cmd" "$1" >>"$log_dir/resurrect-hook.log"
+  fi
+  printf '%s\n' "$1"
+  exit 0
+}
+
+case $cmd in
+  *agent-pane\ *) emit "$cmd" ;;
+  *start-mcp-server* | *mcp-server* | *powershell.exe*) emit "${SHELL:-/bin/sh}" ;;
+esac
+
+set -f
+# shellcheck disable=SC2086 # deliberate word split, same as zellij's own
+set -- $cmd
+set +f
+[ $# -ge 1 ] || emit "$cmd"
+
+case $1 in
+  claude | */claude)
+    shift
+    emit "bash $agent_pane claude --resume-last $*"
+    ;;
+  codex | */codex)
+    shift
+    emit "bash $agent_pane codex --resume-last $*"
+    ;;
+  bash | */bash | sh | */sh)
+    case ${2:-} in
+      */claude-auto-resume.sh)
+        shift 2
+        emit "bash $agent_pane claude --resume-last $*"
+        ;;
+    esac
+    ;;
+  node | */node)
+    case ${2:-} in
+      */codex)
+        shift 2
+        emit "bash $agent_pane codex --resume-last $*"
+        ;;
+    esac
+    ;;
+esac
+emit "$cmd"

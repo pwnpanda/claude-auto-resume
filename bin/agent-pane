@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# agent-pane — run claude or codex so that zellij session resurrection
+# brings back the same conversation instead of a stray child process.
+#
+# Usage:
+#   agent-pane <claude|codex> [--pane-tag TAG] [--resume-last] [agent args...]
+#
+# Zellij records, for every pane, the command line of the *child* of the
+# pane's first process. agent-pane keeps that child stable:
+#
+#   * On first launch it re-execs itself with a random --pane-tag, so the
+#     tag is part of the command line zellij records.
+#   * It then runs an inner copy of itself with identical arguments as its
+#     only child. Whether the pane's first process is your shell (normal
+#     launch) or agent-pane itself (resurrected pane), zellij records
+#     `bash .../agent-pane <agent> --pane-tag TAG ...`.
+#   * The inner copy maps TAG to a session id and resumes that session
+#     when the pane is resurrected (lib/agent-pane/{claude,codex}.sh).
+#
+# --resume-last (added by zellij-resurrect-hook for panes recorded before
+# agent-pane existed) resumes the newest session in the current directory
+# that no other live pane holds.
+#
+# Requires: bash 4.4+, ps, find, sqlite3 (codex only).
+# Logs: ${XDG_STATE_HOME:-~/.local/state}/agent-pane/agent-pane.log,
+#       LOG_LEVEL=DEBUG for more detail (default INFO).
+#
+# See README.md → "Zellij session resurrection".
+
+set -euo pipefail
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-pane"
+TAG_DIR="$STATE_DIR/tags"
+CLAIM_DIR="$STATE_DIR/claims"
+LOG_FILE="$STATE_DIR/agent-pane.log"
+TAG_TTL_DAYS=60
+
+SELF="$(cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+LIB_DIR="$(dirname -- "$(readlink -f -- "$SELF")")/../lib/agent-pane"
+AGENT=""
+TAG=""
+RESUME_LAST=false
+ARGS=()
+
+# Logging goes to a file: stderr belongs to the agent's TUI.
+log() {
+  local level=$1
+  shift
+  if [[ $level == DEBUG && ${LOG_LEVEL:-INFO} != DEBUG ]]; then
+    return 0
+  fi
+  mkdir -p "$STATE_DIR"
+  printf '%s %s [%s %s] %s\n' "$(date '+%F %T')" "$level" "$$" "${TAG:-untagged}" "$*" \
+    >>"$LOG_FILE"
+}
+
+die() {
+  log ERROR "$*"
+  printf 'agent-pane: %s\n' "$*" >&2
+  exit 2
+}
+
+new_uuid() { cat /proc/sys/kernel/random/uuid; }
+
+parse_args() {
+  local usage="usage: agent-pane <claude|codex> [--pane-tag TAG] [--resume-last] [args...]"
+  [[ $# -ge 1 ]] || die "$usage"
+  AGENT=$1
+  shift
+  case $AGENT in
+    claude | codex) ;;
+    *) die "unknown agent '$AGENT' (expected claude or codex)" ;;
+  esac
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --pane-tag)
+        [[ $# -ge 2 ]] || die "--pane-tag needs a value"
+        TAG=$2
+        shift 2
+        ;;
+      --resume-last)
+        RESUME_LAST=true
+        shift
+        ;;
+      *) break ;;
+    esac
+  done
+  if [[ -n $TAG && ! $TAG =~ ^[A-Za-z0-9-]+$ ]]; then
+    die "invalid --pane-tag '$TAG' (use letters, digits, '-')"
+  fi
+  ARGS=("$@")
+}
+
+# The flags agent-pane itself consumed, in canonical order.
+own_flags() {
+  printf '%s\n' --pane-tag "$TAG"
+  if $RESUME_LAST; then printf '%s\n' --resume-last; fi
+}
+
+is_session_leader() {
+  local sid
+  sid=$(ps -o sid= -p "$$" | tr -d ' ')
+  [[ $sid == "$$" ]]
+}
+
+# Outer process: make sure the tag is on our command line, then run the
+# inner copy as our only child. If we are a pane's first process (zellij
+# resurrected us), leave a shell behind when the agent exits.
+run_outer() {
+  local flags status=0
+  if [[ -z $TAG ]]; then
+    TAG=$(new_uuid)
+    mapfile -t flags < <(own_flags)
+    log DEBUG "tagging new $AGENT pane in $PWD"
+    exec bash "$SELF" "$AGENT" "${flags[@]}" "${ARGS[@]}"
+  fi
+  mapfile -t flags < <(own_flags)
+  trap 'true' INT
+  AGENT_PANE_INNER=1 bash "$SELF" "$AGENT" "${flags[@]}" "${ARGS[@]}" || status=$?
+  trap - INT
+  if is_session_leader; then
+    log DEBUG "$AGENT exited ($status) in a pane we own; starting ${SHELL:-/bin/sh}"
+    exec "${SHELL:-/bin/sh}"
+  fi
+  exit "$status"
+}
+
+has_any_arg() {
+  local wanted a
+  for wanted in "$@"; do
+    for a in "${ARGS[@]}"; do
+      [[ $a == "$wanted" ]] && return 0
+    done
+  done
+  return 1
+}
+
+# Run the agent in the foreground as our child. Never exec: the outer
+# process's only child must stay this inner agent-pane.
+run_agent() {
+  local status=0
+  log INFO "run: $*"
+  trap 'true' INT
+  "$@" || status=$?
+  trap - INT
+  log DEBUG "agent exited with $status"
+  return "$status"
+}
+
+run_inner() {
+  mkdir -p "$TAG_DIR" "$CLAIM_DIR"
+  find "$TAG_DIR" -type f -mtime +"$TAG_TTL_DAYS" -delete
+  # shellcheck source=lib/agent-pane/sessions.sh
+  source "$LIB_DIR/sessions.sh"
+  # shellcheck source=lib/agent-pane/claude.sh disable=SC1091
+  source "$LIB_DIR/$AGENT.sh"
+  trap release_claims EXIT
+  "run_$AGENT"
+}
+
+main() {
+  parse_args "$@"
+  if [[ -n ${AGENT_PANE_INNER:-} ]]; then
+    unset AGENT_PANE_INNER
+    run_inner
+  else
+    run_outer
+  fi
+}
+
+main "$@"

@@ -100,7 +100,24 @@ _msg_resuming() {
 # ---------------------------------------------------------------------------
 # Session-discovery helpers
 # ---------------------------------------------------------------------------
-encoded_cwd() { pwd | sed 's|/|-|g'; }
+# Claude Code replaces every non-alphanumeric character of the cwd with '-'.
+encoded_cwd() { local cwd; cwd=$(pwd); printf '%s\n' "${cwd//[^a-zA-Z0-9]/-}"; }
+
+# Session id named by --resume/-r/--session-id in the given args, if any.
+explicit_session_id() {
+  while [[ $# -gt 1 ]]; do
+    case "$1" in
+      --resume|-r|--session-id)
+        # A bare `-r` opens the picker; only a UUID names a session.
+        if [[ "$2" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+          printf '%s\n' "$2"
+        fi
+        return 0 ;;
+    esac
+    shift
+  done
+  return 0
+}
 
 # Snapshot the set of *.jsonl files in the cwd's projects dir. Used to diff
 # before/after claude starts so we can pin the new session UUID exactly.
@@ -499,9 +516,10 @@ _run_claude() {
     [[ -n "$claude_pid" ]] || exit 0
 
     # 2) Pin the session file.
-    local session_file=''
-    if [[ -n "$resume_id" ]]; then
-      session_file="${PROJECTS_DIR}/$(encoded_cwd)/${resume_id}.jsonl"
+    local session_file='' pinned_id
+    pinned_id=${resume_id:-$(explicit_session_id "${extra_args[@]}")}
+    if [[ -n "$pinned_id" ]]; then
+      session_file="${PROJECTS_DIR}/$(encoded_cwd)/${pinned_id}.jsonl"
     else
       i=0
       while (( i++ < 60 )) && [[ -z "$session_file" ]]; do
