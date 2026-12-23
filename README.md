@@ -150,7 +150,9 @@ agent-pane <claude|codex> [--pane-tag TAG] [--resume-last] [agent args...]
    - **codex:** codex can't take an id at launch, so a background watcher
      reads codex's thread index (`threads` in `~/.codex/state_5.sqlite`,
      the index `codex resume` uses) and records the first interactive
-     thread created in this cwd after launch. A resurrected pane runs
+     thread created in this cwd after launch. In Zellij, the watcher also
+     announces that id to the local Matrix bridge so its thread is ready
+     before the first prompt. A resurrected pane runs
      `codex resume <id> <your flags>`.
 4. **Claims.** `agent-pane/claims/<session-id>/pid` marks a session as open in
    a live pane, so two panes never pick the same session.
@@ -336,4 +338,5 @@ MIT. Original work © Karthikeyan N (smart_resume).
 
 | Session | Summary | Date |
 |---------|---------|------|
+| `matrix-codex-prestart` | Announced new Codex TUI sessions to the Matrix bridge as soon as the thread index records their IDs. | 2026-12-23 |
 | `zellij-agent-resume` | Added agent-pane + zellij-resurrect-hook so zellij resurrection resumes the same claude/codex session; fixed cwd encoding and resume pinning in claude-auto-resume.sh | 2026-12-17 |

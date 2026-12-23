@@ -169,11 +169,29 @@ test_codex_new_pane_learns_thread() {
   reset_state
   make_codex_db
   add_thread old-thread 1
+  cat >"$WORK/curl" <<'EOF'
+#!/usr/bin/env bash
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == -d ]]; then
+    printf '%s\n' "$2" >"$PRESTART_EVENT_FILE"
+    exit 0
+  fi
+  shift
+done
+exit 1
+EOF
+  chmod +x "$WORK/curl"
   STUB_SLEEP=3 STUB_ACTION="sqlite3 '$CODEX_HOME/state_5.sqlite' \"insert into threads values
     ('new-thread', '$PROJECT', 'codex-tui', 'cli', 0, \$(date +%s), \$(date +%s));\"" \
+    PRESTART_EVENT_FILE="$WORK/prestart-event.json" ZELLIJ_SESSION_NAME=ai ZELLIJ_PANE_ID=24 \
+    PATH="$WORK:$PATH" \
     run_pane codex -s x
   check "codex new pane starts fresh" "-s x" "$(cat "$STUB_OUT")"
   check "codex new pane records its new thread" "new-thread" "$(only_tag_value)"
+  check "codex new pane announces its session before a prompt" \
+    "prestart new-thread ai 24" \
+    "$(jq -r '[.kind,.session_id,.zellij_session,.zellij_pane_id] | join(" ")' \
+      "$WORK/prestart-event.json" 2>/dev/null || true)"
 }
 
 test_codex_resume_last_picks_newest_unclaimed() {

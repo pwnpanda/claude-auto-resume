@@ -56,6 +56,25 @@ codex_thread_exists() {
   [[ -n "$(codex_sql "select 1 from threads where id = $(sql_quote "$1") and archived = 0;")" ]]
 }
 
+announce_codex_thread() {
+  local sid=$1 payload
+  if [[ -z ${ZELLIJ_SESSION_NAME:-} || -z ${ZELLIJ_PANE_ID:-} ]]; then
+    return 0
+  fi
+  if ! command -v jq >/dev/null || ! command -v curl >/dev/null; then
+    log WARN "cannot announce Codex thread $sid: jq or curl is unavailable"
+    return 0
+  fi
+  payload=$(jq -n --arg sid "$sid" --arg cwd "$PWD" \
+    --arg zs "$ZELLIJ_SESSION_NAME" --arg zp "$ZELLIJ_PANE_ID" \
+    '{v:1,kind:"prestart",session_id:$sid,agent:"codex",cwd:$cwd,
+      zellij_session:$zs,zellij_pane_id:$zp}')
+  if ! curl -fsS --max-time 5 -H 'content-type: application/json' \
+    -d "$payload" "http://127.0.0.1:${SLACKBOT_PORT:-8787}/event" >/dev/null 2>&1; then
+    log WARN "could not announce Codex thread $sid to the Matrix bridge"
+  fi
+}
+
 watch_new_codex_thread() {
   local since=$1 try id
   for ((try = 0; try < CODEX_WATCH_TRIES; try++)); do
@@ -63,6 +82,7 @@ watch_new_codex_thread() {
     id=$(codex_threads_here "$since" | first_claimable)
     if [[ -n $id ]]; then
       write_tag "$id"
+      announce_codex_thread "$id"
       return 0
     fi
   done
